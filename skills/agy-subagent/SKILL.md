@@ -18,11 +18,15 @@ runs, delegate each `agy` call to a background `Agent` worker (e.g., `agy-worker
 - **Always honor what the user specifies in their prompt.**
   - If the user names a model (e.g. `Gemini Neon (High)` → `gemini-4-neon-high`,
     `Gemini Helium (High)` → `gemini-helium-high`, `Gemini Carbon (High)` →
-    `gemini-4-carbon-high`, `Gemini Hydrogen (Medium)` → `gemini-4-hydrogen-medium`),
-    pass that exact `model` ID to `agy_spawn` (and `agy_message` if overriding).
-  - If unsure of exact IDs, call `agy_list_models` first.
+    `gemini-4-carbon-high`, `Gemini Hydrogen (Medium)` → `gemini-4-hydrogen-medium`,
+    `Orchestrator (Neon)` → `orchestrator` / `orchestrator-neon` / `gemini-pro-orchestrator-neon`,
+    `Orchestrator (Carbon)` → `orchestrator-carbon` / `gemini-pro-orchestrator`),
+    pass that exact `model` ID or alias to `agy_spawn` (and `agy_message` if overriding).
+  - If unsure of exact IDs, call `agy_list_models` first (it marks `is_orchestrator` and
+    `supports_effort` and returns `aliases`).
   - If the user specifies an effort level (`none`, `low`, `medium`, `high`, `xhigh`, `max`), pass it
-    via `effort`.
+    via `effort`. **Note:** Orchestrator models manage planning/execution internally and do not
+    support `--effort` (`server.py` automatically strips `--effort` and returns a `warning` if passed).
   - If unspecified, leave `model` and `effort` omitted.
 
 ## Role Presets & Guardrails

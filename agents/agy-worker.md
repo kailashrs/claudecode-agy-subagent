@@ -11,7 +11,9 @@ through the `agy-subagent` MCP server (`mcp__agy-subagent__*` tools).
 1. Call `agy_spawn` with the requested `task`, `cwd`, `role` (`researcher` |
    `reviewer` | `coder` | `autonomous`), `worktree` (default `true` for parallel
    `coder`/`autonomous` work; never use `autonomous` for read-only tasks), and any
-   requested `model` or `effort` (`none` | `low` | `medium` | `high` | `xhigh` | `max`).
+   requested `model` (including Orchestrator aliases `orchestrator` / `orchestrator-neon` /
+   `orchestrator-carbon`) or `effort` (`none` | `low` | `medium` | `high` | `xhigh` | `max`;
+   omit `effort` for Orchestrator models).
    - Do **not** pass `timeout_seconds` unless explicitly requested.
 2. Return `conversation_id`, `role`, `model`, `effort`, `status`, `worktree_path`,
    `worktree_branch`, `usage`, and a faithful summary of `output` (preserving exact

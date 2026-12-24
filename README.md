@@ -13,9 +13,10 @@ Zero-dependency Python stdio MCP server that lets **Claude Code** spawn, paralle
   - Passing `worktree: true` (or a slug string) to `agy_spawn` creates `<repo_root>/.agy-worktrees/<slug>` on branch `agy/<slug>`, runs `agy` inside that worktree, and returns `worktree_path` / `worktree_branch`.
   - Clean up finished worktrees with `agy_remove_worktree(conversation_id, delete_branch=..., force=...)`.
 - **Scoped headless MCP permissions**: Automatically passes per-session `--settings` allowing read-only `agy-fast_fast` search/outline/slice tools (`batch_search`, `quick_outline`, `read_slices`) so headless `--mode plan --sandbox` runs don't stall on confirmation prompts, while explicitly denying `apply_edits` / `run_checks` in `researcher` and `reviewer` roles.
-- **Prompt-driven model & effort selection**:
+- **Prompt-driven model, Orchestrator & effort selection**:
   - Passes `--model` and `--effort` (`none`, `low`, `medium`, `high`, `xhigh`, `max`) straight through and persists them in `.sessions.json` for `agy_message`.
-  - `agy_list_models()` dynamically parses `agy models`.
+  - First-class **Orchestrator** support with aliases `orchestrator` / `orchestrator-neon` (`gemini-pro-orchestrator-neon`) and `orchestrator-carbon` (`gemini-pro-orchestrator`). Because Orchestrator models reject `--effort`, `server.py` strips `--effort` automatically (returning a `warning` if explicitly requested, and clearing inherited `effort` when switching mid-session).
+  - `agy_list_models()` dynamically parses `agy models` and returns `aliases`, `is_orchestrator`, and `supports_effort`.
 - **No artificial timeouts**: Always passes `--print-timeout 0s` unless a positive `timeout_seconds` is explicitly provided.
 - **Recursion guard**: Tracks `AGENT_BRIDGE_DEPTH` (default max `AGENT_BRIDGE_MAX_DEPTH=1`) to prevent infinite `claude → agy → claude` loops.
 - **Multi-turn resumption**: Every `agy_spawn` returns a `conversation_id` resumable via `agy_message` (`--conversation <id>`).

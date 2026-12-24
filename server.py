@@ -15,12 +15,17 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "agy-subagent"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 MAX_STORED_SESSIONS = 100
 WORKTREES_DIRNAME = ".agy-worktrees"
 SESSIONS_PATH = Path(__file__).resolve().parent / ".sessions.json"
 EFFORT_LEVELS: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
+MODEL_ALIASES: dict[str, str] = {
+    "orchestrator": "gemini-pro-orchestrator-neon",
+    "orchestrator-neon": "gemini-pro-orchestrator-neon",
+    "orchestrator-carbon": "gemini-pro-orchestrator",
+}
 DEFAULT_MAX_BRIDGE_DEPTH = 1
 READONLY_MCP_ALLOW: tuple[str, ...] = (
     "mcp(agy-fast_fast/batch_search)",
@@ -125,6 +130,34 @@ def _validate_effort(effort: str | None) -> str | None:
     if effort not in EFFORT_LEVELS:
         raise ValueError(f"Unknown effort {effort!r}. Valid levels: {', '.join(EFFORT_LEVELS)}")
     return effort
+
+
+def _resolve_model(model: str | None) -> str | None:
+    normalized = _normalize_optional_str(model)
+    if normalized is None:
+        return None
+    return MODEL_ALIASES.get(normalized.lower(), normalized)
+
+
+def _is_orchestrator_model(model: str | None) -> bool:
+    return bool(model and model.startswith("gemini-pro-orchestrator"))
+
+
+def _resolve_model_and_effort(
+    model: str | None,
+    effort: str | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve model aliases and strip `--effort` for Orchestrator models (which reject it)."""
+    resolved_model = _resolve_model(model)
+    validated_effort = _validate_effort(_normalize_optional_str(effort))
+    warning: str | None = None
+    if _is_orchestrator_model(resolved_model) and validated_effort is not None:
+        warning = (
+            f"Ignored effort={validated_effort!r}: Orchestrator model {resolved_model!r} "
+            "manages planning/execution internally and does not support --effort."
+        )
+        validated_effort = None
+    return resolved_model, validated_effort, warning
 
 
 def _check_bridge_depth() -> tuple[int, str | None]:
@@ -255,8 +288,7 @@ def build_agy_args(
     timeout_seconds: int = 0,
 ) -> list[str]:
     preset = ROLE_PRESETS[role]
-    effort = _validate_effort(_normalize_optional_str(effort))
-    model = _normalize_optional_str(model)
+    model, effort, _ = _resolve_model_and_effort(model, effort)
 
     cmd = [agy_bin, "--output-format", "json"]
     if conversation_id:
@@ -319,7 +351,15 @@ def parse_agy_models_output(raw_output: str) -> list[dict[str, str]]:
             model_id, display_name = match.group(1), match.group(2).strip()
             if model_id not in seen:
                 seen.add(model_id)
-                models.append({"id": model_id, "name": display_name})
+                is_orch = _is_orchestrator_model(model_id)
+                models.append(
+                    {
+                        "id": model_id,
+                        "name": display_name,
+                        "is_orchestrator": is_orch,
+                        "supports_effort": not is_orch,
+                    }
+                )
     return models
 
 
@@ -357,6 +397,7 @@ def _build_response_payload(
     model: str | None = None,
     effort: str | None = None,
     worktree_info: dict[str, str] | None = None,
+    warning: str | None = None,
 ) -> dict[str, Any]:
     status = parsed.get("status")
     ok = returncode == 0 and status in (None, "SUCCESS")
@@ -373,6 +414,8 @@ def _build_response_payload(
         payload["model"] = model
     if effort:
         payload["effort"] = effort
+    if warning:
+        payload["warning"] = warning
     if worktree_info:
         payload["worktree_path"] = worktree_info.get("worktree_path")
         payload["worktree_branch"] = worktree_info.get("worktree_branch")
@@ -425,7 +468,12 @@ def handle_agy_list_models(_args: dict[str, Any]) -> dict[str, Any]:
             "error": (res.stderr or res.stdout).strip() or "Failed to list `agy` models.",
         }
     models = parse_agy_models_output(res.stdout + "\n" + res.stderr)
-    return {"ok": True, "effort_levels": list(EFFORT_LEVELS), "models": models}
+    return {
+        "ok": True,
+        "effort_levels": list(EFFORT_LEVELS),
+        "aliases": dict(MODEL_ALIASES),
+        "models": models,
+    }
 
 
 def handle_agy_spawn(args: dict[str, Any]) -> dict[str, Any]:
@@ -433,8 +481,7 @@ def handle_agy_spawn(args: dict[str, Any]) -> dict[str, Any]:
     cwd = (args.get("cwd") or "").strip()
     role = (args.get("role") or "reviewer").strip()
     worktree = args.get("worktree", False)
-    model = _normalize_optional_str(args.get("model"))
-    effort = _validate_effort(_normalize_optional_str(args.get("effort")))
+    model, effort, warning = _resolve_model_and_effort(args.get("model"), args.get("effort"))
     add_dirs = args.get("add_dirs")
     allow_mcp_tools = args.get("allow_mcp_tools")
     timeout_seconds = int(args.get("timeout_seconds") or 0)
@@ -504,6 +551,7 @@ def handle_agy_spawn(args: dict[str, Any]) -> dict[str, Any]:
         model=model,
         effort=effort,
         worktree_info=worktree_info,
+        warning=warning,
     )
 
 
@@ -526,10 +574,17 @@ def handle_agy_message(args: dict[str, Any]) -> dict[str, Any]:
     stored = sessions.get(conversation_id, {})
     cwd = (args.get("cwd") or stored.get("cwd") or "").strip()
     role = (args.get("role") or stored.get("role") or "reviewer").strip()
-    model = _normalize_optional_str(args.get("model")) or _normalize_optional_str(stored.get("model"))
-    effort = _validate_effort(
-        _normalize_optional_str(args.get("effort")) or _normalize_optional_str(stored.get("effort"))
-    )
+    raw_model = _normalize_optional_str(args.get("model"))
+    model = _resolve_model(raw_model) if raw_model is not None else _resolve_model(stored.get("model"))
+    raw_effort = _normalize_optional_str(args.get("effort"))
+    # Avoid leaking stored effort when switching mid-session onto an Orchestrator model.
+    if raw_effort is not None:
+        candidate_effort: str | None = raw_effort
+    elif _is_orchestrator_model(model):
+        candidate_effort = None
+    else:
+        candidate_effort = _normalize_optional_str(stored.get("effort"))
+    model, effort, warning = _resolve_model_and_effort(model, candidate_effort)
 
     if not cwd or not os.path.isdir(cwd):
         raise ValueError(f"`cwd` must be an existing directory (or known from session): {cwd!r}")
@@ -587,6 +642,7 @@ def handle_agy_message(args: dict[str, Any]) -> dict[str, Any]:
         model=model,
         effort=effort,
         worktree_info=worktree_info,
+        warning=warning,
     )
 
 
@@ -697,7 +753,9 @@ TOOLS: list[dict[str, Any]] = [
                 "model": {
                     "type": "string",
                     "description": (
-                        "Optional `agy` model ID (call `agy_list_models` to inspect available models). "
+                        "Optional `agy` model ID or alias (call `agy_list_models` to inspect available models). "
+                        "Supports Orchestrator aliases: 'orchestrator' / 'orchestrator-neon' -> "
+                        "'gemini-pro-orchestrator-neon', 'orchestrator-carbon' -> 'gemini-pro-orchestrator'. "
                         "Match what the user prompt specifies; leave omitted if unspecified."
                     ),
                 },
@@ -706,7 +764,8 @@ TOOLS: list[dict[str, Any]] = [
                     "enum": list(EFFORT_LEVELS),
                     "description": (
                         "Optional reasoning effort (`--effort`: none, low, medium, high, xhigh, max). "
-                        "Match what the user prompt specifies; leave omitted if unspecified."
+                        "Match what the user prompt specifies; omitted automatically for Orchestrator models "
+                        "(which manage planning/execution internally and reject `--effort`)."
                     ),
                 },
                 "add_dirs": {
@@ -759,12 +818,18 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional model override (defaults to the session's stored model).",
+                    "description": (
+                        "Optional model ID or alias override (supports 'orchestrator', 'orchestrator-neon', "
+                        "'orchestrator-carbon'; defaults to the session's stored model)."
+                    ),
                 },
                 "effort": {
                     "type": "string",
                     "enum": list(EFFORT_LEVELS),
-                    "description": "Optional effort override (none, low, medium, high, xhigh, max; defaults to the session's stored effort).",
+                    "description": (
+                        "Optional effort override (none, low, medium, high, xhigh, max; defaults to stored effort, "
+                        "or omitted automatically when switching to an Orchestrator model)."
+                    ),
                 },
                 "allow_mcp_tools": {
                     "type": "array",

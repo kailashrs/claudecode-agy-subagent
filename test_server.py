@@ -120,6 +120,7 @@ class AgySubagentServerTests(unittest.TestCase):
         raw = (
             "\r\x1b[2K⠋ Fetching available models...\r\n"
             "gemini-4-neon-high\tGemini Neon (High)\n"
+            "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
             "claude-opus-5-5-high      Claude Opus 5.5 (High)\n"
             "gemini-4-neon-high        Gemini Neon (High)\n"
         )
@@ -127,8 +128,24 @@ class AgySubagentServerTests(unittest.TestCase):
         self.assertEqual(
             models,
             [
-                {"id": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
-                {"id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)"},
+                {
+                    "id": "gemini-4-neon-high",
+                    "name": "Gemini Neon (High)",
+                    "is_orchestrator": False,
+                    "supports_effort": True,
+                },
+                {
+                    "id": "gemini-pro-orchestrator-neon",
+                    "name": "Orchestrator (Neon)",
+                    "is_orchestrator": True,
+                    "supports_effort": False,
+                },
+                {
+                    "id": "claude-opus-5-5-high",
+                    "name": "Claude Opus 5.5 (High)",
+                    "is_orchestrator": False,
+                    "supports_effort": True,
+                },
             ],
         )
 
@@ -229,6 +246,92 @@ class AgySubagentServerTests(unittest.TestCase):
                 self.assertTrue(rm_data["ok"])
                 self.assertTrue(rm_data["branch_deleted"])
                 self.assertFalse(Path(spawn_data["worktree_path"]).exists())
+
+    def test_orchestrator_aliases_and_effort_stripping(self) -> None:
+        cmd = server.build_agy_args(
+            agy_bin="/opt/homebrew/bin/agy",
+            prompt="plan refactor",
+            role="reviewer",
+            model="orchestrator-carbon",
+            effort="high",
+        )
+        self.assertIn("--model", cmd)
+        self.assertIn("gemini-pro-orchestrator", cmd)
+        self.assertNotIn("--effort", cmd)
+
+        fake_out = json.dumps(
+            {
+                "conversation_id": "conv-orch",
+                "status": "SUCCESS",
+                "response": "Done",
+                "duration_seconds": 1.0,
+                "num_turns": 1,
+            }
+        )
+        with mock.patch.object(server, "find_agy_binary", return_value="/opt/homebrew/bin/agy"):
+            with mock.patch.dict(os.environ, {"AGENT_BRIDGE_DEPTH": "0"}, clear=False):
+                with mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=fake_out, stderr=""),
+                ) as mock_run:
+                    # Explicit effort with Orchestrator alias warns & omits --effort
+                    spawn_resp = server.process_request(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 40,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "agy_spawn",
+                                "arguments": {
+                                    "task": "Audit architecture",
+                                    "cwd": self.tmpdir.name,
+                                    "role": "reviewer",
+                                    "model": "orchestrator",
+                                    "effort": "high",
+                                },
+                            },
+                        }
+                    )
+                    data = json.loads(spawn_resp["result"]["content"][0]["text"])
+                    self.assertTrue(data["ok"])
+                    self.assertEqual(data["model"], "gemini-pro-orchestrator-neon")
+                    self.assertNotIn("effort", data)
+                    self.assertIn("does not support --effort", data["warning"])
+                    self.assertNotIn("--effort", mock_run.call_args_list[0].args[0])
+
+                    # Switching a non-orchestrator session with stored effort -> orchestrator clears effort silently
+                    server.record_session(
+                        "conv-switch",
+                        {
+                            "conversation_id": "conv-switch",
+                            "cwd": self.tmpdir.name,
+                            "role": "coder",
+                            "model": "gemini-4-neon-high",
+                            "effort": "high",
+                            "turns": 1,
+                        },
+                    )
+                    msg_resp = server.process_request(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 41,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "agy_message",
+                                "arguments": {
+                                    "conversation_id": "conv-switch",
+                                    "message": "Continue with orchestrator",
+                                    "model": "orchestrator-carbon",
+                                },
+                            },
+                        }
+                    )
+                    msg_data = json.loads(msg_resp["result"]["content"][0]["text"])
+                    self.assertTrue(msg_data["ok"])
+                    self.assertEqual(msg_data["model"], "gemini-pro-orchestrator")
+                    self.assertNotIn("effort", msg_data)
+                    self.assertNotIn("warning", msg_data)
+                    self.assertNotIn("--effort", mock_run.call_args_list[1].args[0])
 
     def test_recursion_guard_blocks_nested_bridge(self) -> None:
         with mock.patch.dict(os.environ, {"AGENT_BRIDGE_DEPTH": "1", "AGENT_BRIDGE_MAX_DEPTH": "1"}):
