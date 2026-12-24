@@ -1,0 +1,53 @@
+# Claude Code → Antigravity Subagent Bridge (`claudecode-agy-subagent`)
+
+Zero-dependency Python stdio MCP server that lets **Claude Code** spawn, parallelize, and resume **Google Antigravity (`agy`)** subagents with role presets, prompt-driven model/effort selection, automatic git worktree isolation, and a recursion guard.
+
+## Features
+
+- **Role presets**:
+  - `researcher` — Read-only exploration (`--mode plan --sandbox`)
+  - `reviewer` — Adversarial critique (`--mode plan --sandbox`)
+  - `coder` — Implementation (`--mode accept-edits`)
+  - `autonomous` — Full tool access (`--dangerously-skip-permissions`; pair with `worktree: true`)
+- **Automatic git worktree creation & cleanup**:
+  - Passing `worktree: true` (or a slug string) to `agy_spawn` creates `<repo_root>/.agy-worktrees/<slug>` on branch `agy/<slug>`, runs `agy` inside that worktree, and returns `worktree_path` / `worktree_branch`.
+  - Clean up finished worktrees with `agy_remove_worktree(conversation_id, delete_branch=..., force=...)`.
+- **Prompt-driven model & effort selection**:
+  - Passes `--model` and `--effort` (`low`, `medium`, `high`, `max`) straight through and persists them in `.sessions.json` for `agy_message`.
+  - `agy_list_models()` dynamically parses `agy models`.
+- **No artificial timeouts**: Always passes `--print-timeout 0s` unless a positive `timeout_seconds` is explicitly provided.
+- **Recursion guard**: Tracks `AGENT_BRIDGE_DEPTH` (default max `AGENT_BRIDGE_MAX_DEPTH=1`) to prevent infinite `claude → agy → claude` loops.
+- **Multi-turn resumption**: Every `agy_spawn` returns a `conversation_id` resumable via `agy_message` (`--conversation <id>`).
+
+## Installation
+
+1. Clone:
+   ```bash
+   git clone https://github.com/kailashrs/claudecode-agy-subagent.git ~/.claude/mcp-servers/agy-subagent
+   ```
+2. Register in Claude Code:
+   ```bash
+   claude mcp add --scope user agy-subagent -- python3 ~/.claude/mcp-servers/agy-subagent/server.py
+   ```
+3. (Optional) Link the skill and worker agent:
+   ```bash
+   ln -s ~/.claude/mcp-servers/agy-subagent/skills/agy-subagent ~/.claude/skills/agy-subagent
+   mkdir -p ~/.claude/agents
+   ln -s ~/.claude/mcp-servers/agy-subagent/agents/agy-worker.md ~/.claude/agents/agy-worker.md
+   ```
+4. (Optional) If `agy` is in a non-standard location, pass `-e AGY_BIN=/path/to/agy` when running `claude mcp add`.
+
+## MCP Tools
+
+- `agy_spawn(task, cwd, role="reviewer", worktree=False, model=None, effort=None, add_dirs=None, timeout_seconds=0)`
+- `agy_message(conversation_id, message, cwd=None, role=None, model=None, effort=None, timeout_seconds=0)`
+- `agy_list_models()`
+- `agy_list_sessions(limit=20)`
+- `agy_remove_worktree(conversation_id, delete_branch=False, force=False)`
+- `agy_health()`
+
+## Tests
+
+```bash
+python3 -m unittest discover -s . -p "test_*.py" -v
+```
