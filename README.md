@@ -12,8 +12,9 @@ Zero-dependency Python stdio MCP server that lets **Claude Code** spawn, paralle
 - **Automatic git worktree creation & cleanup**:
   - Passing `worktree: true` (or a slug string) to `agy_spawn` creates `<repo_root>/.agy-worktrees/<slug>` on branch `agy/<slug>`, runs `agy` inside that worktree, and returns `worktree_path` / `worktree_branch`.
   - Clean up finished worktrees with `agy_remove_worktree(conversation_id, delete_branch=..., force=...)`.
+- **Scoped headless MCP permissions**: Automatically passes per-session `--settings` allowing read-only `agy-fast_fast` search/outline/slice tools (`batch_search`, `quick_outline`, `read_slices`) so headless `--mode plan --sandbox` runs don't stall on confirmation prompts, while explicitly denying `apply_edits` / `run_checks` in `researcher` and `reviewer` roles.
 - **Prompt-driven model & effort selection**:
-  - Passes `--model` and `--effort` (`low`, `medium`, `high`, `max`) straight through and persists them in `.sessions.json` for `agy_message`.
+  - Passes `--model` and `--effort` (`none`, `low`, `medium`, `high`, `xhigh`, `max`) straight through and persists them in `.sessions.json` for `agy_message`.
   - `agy_list_models()` dynamically parses `agy models`.
 - **No artificial timeouts**: Always passes `--print-timeout 0s` unless a positive `timeout_seconds` is explicitly provided.
 - **Recursion guard**: Tracks `AGENT_BRIDGE_DEPTH` (default max `AGENT_BRIDGE_MAX_DEPTH=1`) to prevent infinite `claude → agy → claude` loops.

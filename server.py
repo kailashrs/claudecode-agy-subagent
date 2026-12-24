@@ -15,13 +15,22 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "agy-subagent"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 MAX_STORED_SESSIONS = 100
 WORKTREES_DIRNAME = ".agy-worktrees"
 SESSIONS_PATH = Path(__file__).resolve().parent / ".sessions.json"
-EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "max")
+EFFORT_LEVELS: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
 DEFAULT_MAX_BRIDGE_DEPTH = 1
+READONLY_MCP_ALLOW: tuple[str, ...] = (
+    "mcp(agy-fast_fast/batch_search)",
+    "mcp(agy-fast_fast/quick_outline)",
+    "mcp(agy-fast_fast/read_slices)",
+)
+READONLY_MCP_DENY: tuple[str, ...] = (
+    "mcp(agy-fast_fast/apply_edits)",
+    "mcp(agy-fast_fast/run_checks)",
+)
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 MODEL_LINE_RE = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._:-]*)(?:\t|\s{2,})(.+)$")
@@ -215,6 +224,25 @@ def record_session(conversation_id: str, meta: dict[str, Any]) -> None:
     save_sessions(sessions)
 
 
+def _build_settings_json(role: str, allow_mcp_tools: list[str] | None = None) -> str | None:
+    """Build per-session `--settings` JSON so read-only MCP search tools work in print mode."""
+    if role == "autonomous" and not allow_mcp_tools:
+        return None
+    allow: list[str] = list(READONLY_MCP_ALLOW)
+    for item in allow_mcp_tools or []:
+        rule = str(item).strip()
+        if not rule:
+            continue
+        if not rule.startswith("mcp("):
+            rule = f"mcp({rule})"
+        if rule not in allow:
+            allow.append(rule)
+    permissions: dict[str, list[str]] = {"allow": allow}
+    if role in ("researcher", "reviewer"):
+        permissions["deny"] = list(READONLY_MCP_DENY)
+    return json.dumps({"permissions": permissions}, separators=(",", ":"))
+
+
 def build_agy_args(
     agy_bin: str,
     prompt: str,
@@ -223,6 +251,7 @@ def build_agy_args(
     model: str | None = None,
     effort: str | None = None,
     add_dirs: list[str] | None = None,
+    allow_mcp_tools: list[str] | None = None,
     timeout_seconds: int = 0,
 ) -> list[str]:
     preset = ROLE_PRESETS[role]
@@ -234,6 +263,10 @@ def build_agy_args(
         cmd.extend(["--conversation", conversation_id])
 
     cmd.extend(preset["flags"])
+
+    settings_json = _build_settings_json(role, allow_mcp_tools=allow_mcp_tools)
+    if settings_json:
+        cmd.extend(["--settings", settings_json])
 
     if model:
         cmd.extend(["--model", model])
@@ -403,6 +436,7 @@ def handle_agy_spawn(args: dict[str, Any]) -> dict[str, Any]:
     model = _normalize_optional_str(args.get("model"))
     effort = _validate_effort(_normalize_optional_str(args.get("effort")))
     add_dirs = args.get("add_dirs")
+    allow_mcp_tools = args.get("allow_mcp_tools")
     timeout_seconds = int(args.get("timeout_seconds") or 0)
 
     if not task:
@@ -434,6 +468,7 @@ def handle_agy_spawn(args: dict[str, Any]) -> dict[str, Any]:
         model=model,
         effort=effort,
         add_dirs=add_dirs if isinstance(add_dirs, list) else None,
+        allow_mcp_tools=allow_mcp_tools if isinstance(allow_mcp_tools, list) else None,
         timeout_seconds=timeout_seconds,
     )
 
@@ -475,6 +510,7 @@ def handle_agy_spawn(args: dict[str, Any]) -> dict[str, Any]:
 def handle_agy_message(args: dict[str, Any]) -> dict[str, Any]:
     conversation_id = (args.get("conversation_id") or "").strip()
     message = (args.get("message") or "").strip()
+    allow_mcp_tools = args.get("allow_mcp_tools")
     timeout_seconds = int(args.get("timeout_seconds") or 0)
 
     if not conversation_id:
@@ -511,6 +547,7 @@ def handle_agy_message(args: dict[str, Any]) -> dict[str, Any]:
         conversation_id=conversation_id,
         model=model,
         effort=effort,
+        allow_mcp_tools=allow_mcp_tools if isinstance(allow_mcp_tools, list) else None,
         timeout_seconds=timeout_seconds,
     )
 
@@ -668,7 +705,7 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": list(EFFORT_LEVELS),
                     "description": (
-                        "Optional reasoning effort (`--effort`: low, medium, high, max). "
+                        "Optional reasoning effort (`--effort`: none, low, medium, high, xhigh, max). "
                         "Match what the user prompt specifies; leave omitted if unspecified."
                     ),
                 },
@@ -676,6 +713,14 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional additional directories to expose via `--add-dir`.",
+                },
+                "allow_mcp_tools": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional extra MCP permission rules (e.g. 'server/tool' or 'server/*') added to per-session "
+                        "`--settings`. Read-only `agy-fast_fast` search/outline/slice tools are pre-allowed automatically."
+                    ),
                 },
                 "timeout_seconds": {
                     "type": "integer",
@@ -719,7 +764,12 @@ TOOLS: list[dict[str, Any]] = [
                 "effort": {
                     "type": "string",
                     "enum": list(EFFORT_LEVELS),
-                    "description": "Optional effort override (defaults to the session's stored effort).",
+                    "description": "Optional effort override (none, low, medium, high, xhigh, max; defaults to the session's stored effort).",
+                },
+                "allow_mcp_tools": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional extra MCP permission rules (e.g. 'server/tool' or 'server/*') added to per-session `--settings`.",
                 },
                 "timeout_seconds": {
                     "type": "integer",

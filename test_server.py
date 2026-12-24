@@ -77,8 +77,24 @@ class AgySubagentServerTests(unittest.TestCase):
         self.assertIn("--effort", reviewer_cmd)
         self.assertIn("high", reviewer_cmd)
         self.assertIn("--add-dir", reviewer_cmd)
+        self.assertIn("--settings", reviewer_cmd)
+        settings_payload = json.loads(reviewer_cmd[reviewer_cmd.index("--settings") + 1])
+        self.assertIn("mcp(agy-fast_fast/batch_search)", settings_payload["permissions"]["allow"])
+        self.assertIn("mcp(agy-fast_fast/apply_edits)", settings_payload["permissions"]["deny"])
         self.assertIn("0s", reviewer_cmd)
         self.assertEqual(reviewer_cmd[-1], "--print=- check leading dash")
+
+        xhigh_cmd = server.build_agy_args(
+            agy_bin="/opt/homebrew/bin/agy",
+            prompt="deep review",
+            role="coder",
+            effort="xhigh",
+            allow_mcp_tools=["ghidra/*"],
+        )
+        self.assertIn("xhigh", xhigh_cmd)
+        coder_settings = json.loads(xhigh_cmd[xhigh_cmd.index("--settings") + 1])
+        self.assertIn("mcp(ghidra/*)", coder_settings["permissions"]["allow"])
+        self.assertNotIn("deny", coder_settings["permissions"])
 
         auto_cmd = server.build_agy_args(
             agy_bin="/opt/homebrew/bin/agy",

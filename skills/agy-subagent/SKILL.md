@@ -21,7 +21,7 @@ runs, delegate each `agy` call to a background `Agent` worker (e.g., `agy-worker
     `gemini-4-carbon-high`, `Gemini Hydrogen (Medium)` → `gemini-4-hydrogen-medium`),
     pass that exact `model` ID to `agy_spawn` (and `agy_message` if overriding).
   - If unsure of exact IDs, call `agy_list_models` first.
-  - If the user specifies an effort level (`low`, `medium`, `high`, `max`), pass it
+  - If the user specifies an effort level (`none`, `low`, `medium`, `high`, `xhigh`, `max`), pass it
     via `effort`.
   - If unspecified, leave `model` and `effort` omitted.
 
