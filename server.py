@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -15,11 +16,13 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "agy-subagent"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 MAX_STORED_SESSIONS = 100
 WORKTREES_DIRNAME = ".agy-worktrees"
 SESSIONS_PATH = Path(__file__).resolve().parent / ".sessions.json"
+JOBS_DIR = Path(__file__).resolve().parent / ".jobs"
+JOB_STATUS_VALUES: tuple[str, ...] = ("running", "completed", "failed", "cancelled")
 EFFORT_LEVELS: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
 MODEL_ALIASES: dict[str, str] = {
     "orchestrator": "gemini-pro-orchestrator-neon",
@@ -238,6 +241,13 @@ def load_sessions() -> dict[str, dict[str, Any]]:
         return {}
 
 
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
 def save_sessions(sessions: dict[str, dict[str, Any]]) -> None:
     if len(sessions) > MAX_STORED_SESSIONS:
         ordered = sorted(
@@ -246,7 +256,274 @@ def save_sessions(sessions: dict[str, dict[str, Any]]) -> None:
             reverse=True,
         )[:MAX_STORED_SESSIONS]
         sessions = dict(ordered)
-    SESSIONS_PATH.write_text(json.dumps(sessions, indent=2), encoding="utf-8")
+    _atomic_write_json(SESSIONS_PATH, sessions)
+
+
+def _is_pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _read_tail(path: Path, max_chars: int = 1500) -> str:
+    if not path.exists():
+        return ""
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+        return content[-max_chars:] if len(content) > max_chars else content
+    except Exception:
+        return ""
+
+
+def _start_detached_job(
+    *,
+    cmd: list[str],
+    cwd: str,
+    bridge_depth: int,
+    timeout_seconds: int,
+    meta: dict[str, Any],
+    session_meta: dict[str, Any],
+) -> dict[str, Any]:
+    job_id = uuid.uuid4().hex[:12]
+    job_dir = JOBS_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    now = time.time()
+    job_meta = dict(meta)
+    job_meta.update(
+        {
+            "job_id": job_id,
+            "status": "running",
+            "pid": None,
+            "runner_pid": None,
+            "created_at": now,
+            "started_at": now,
+            "finished_at": None,
+            "exit_code": None,
+        }
+    )
+    _atomic_write_json(job_dir / "meta.json", job_meta)
+    _atomic_write_json(
+        job_dir / "job.json",
+        {
+            "job_id": job_id,
+            "cmd": cmd,
+            "cwd": cwd,
+            "env_overrides": {"AGENT_BRIDGE_DEPTH": str(bridge_depth + 1)},
+            "timeout_seconds": timeout_seconds,
+            "sessions_path": str(SESSIONS_PATH),
+            "session_meta": session_meta,
+        },
+    )
+
+    runner = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "--run-job", str(job_dir)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    job_meta["runner_pid"] = runner.pid
+    _atomic_write_json(job_dir / "meta.json", job_meta)
+
+    resp: dict[str, Any] = {
+        "ok": True,
+        "background": True,
+        "job_id": job_id,
+        "runner_pid": runner.pid,
+        "status": "running",
+        "role": job_meta.get("role"),
+        "cwd": cwd,
+    }
+    for key in (
+        "conversation_id",
+        "model",
+        "effort",
+        "warning",
+        "worktree_path",
+        "worktree_branch",
+        "repo_root",
+    ):
+        if key in job_meta and job_meta[key] is not None:
+            resp[key] = job_meta[key]
+    return resp
+
+
+def run_detached_job(job_dir: Path) -> None:
+    """Worker entrypoint executed in a detached session to supervise one `agy` run."""
+    global SESSIONS_PATH
+    job_spec = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+    if job_spec.get("sessions_path"):
+        SESSIONS_PATH = Path(job_spec["sessions_path"])
+    meta_path = job_dir / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    stdout_path = job_dir / "stdout.json"
+    stderr_path = job_dir / "stderr.log"
+    timeout_seconds = int(job_spec.get("timeout_seconds") or 0)
+    effective_timeout = timeout_seconds if timeout_seconds > 0 else None
+
+    meta["runner_pid"] = os.getpid()
+    _atomic_write_json(meta_path, meta)
+
+    env = dict(os.environ)
+    for k, v in (job_spec.get("env_overrides") or {}).items():
+        env[str(k)] = str(v)
+
+    returncode = -1
+    error_msg: str | None = None
+    try:
+        with (
+            stdout_path.open("w", encoding="utf-8") as stdout_f,
+            stderr_path.open("w", encoding="utf-8") as stderr_f,
+        ):
+            proc = subprocess.Popen(
+                job_spec["cmd"],
+                stdin=subprocess.DEVNULL,
+                stdout=stdout_f,
+                stderr=stderr_f,
+                cwd=job_spec["cwd"],
+                env=env,
+                text=True,
+            )
+            meta["pid"] = proc.pid
+            _atomic_write_json(meta_path, meta)
+            try:
+                returncode = proc.wait(timeout=effective_timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                returncode = proc.wait()
+                error_msg = f"Antigravity timed out after {effective_timeout}s"
+    except Exception as exc:
+        error_msg = str(exc)
+
+    parsed = parse_agy_json_output(
+        stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.exists() else ""
+    )
+    stderr_text = (
+        ANSI_ESCAPE_RE.sub("", stderr_path.read_text(encoding="utf-8", errors="replace")).strip()
+        if stderr_path.exists()
+        else ""
+    )
+
+    latest_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else meta
+    session_meta = dict(job_spec.get("session_meta") or {})
+    conversation_id = parsed.get("conversation_id") or latest_meta.get("conversation_id") or session_meta.get("conversation_id") or ""
+    if conversation_id:
+        session_meta["conversation_id"] = conversation_id
+        session_meta["updated_at"] = time.time()
+        record_session(conversation_id, session_meta)
+
+    if latest_meta.get("status") == "cancelled":
+        return
+
+    latest_meta["conversation_id"] = conversation_id
+    latest_meta["exit_code"] = returncode
+    latest_meta["finished_at"] = time.time()
+    status = parsed.get("status")
+    ok = error_msg is None and returncode == 0 and status in (None, "SUCCESS")
+    latest_meta["status"] = "completed" if ok else "failed"
+    if error_msg:
+        latest_meta["error"] = error_msg
+    elif not ok and stderr_text:
+        latest_meta["stderr_tail"] = stderr_text[-1500:]
+    _atomic_write_json(meta_path, latest_meta)
+
+
+def _read_job_status(job_id: str) -> dict[str, Any]:
+    job_dir = JOBS_DIR / job_id
+    meta_path = job_dir / "meta.json"
+    if not meta_path.exists():
+        return {"ok": False, "error": f"Unknown job_id: {job_id!r}"}
+
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    status = meta.get("status", "unknown")
+    if status == "running":
+        runner_pid = meta.get("runner_pid")
+        child_pid = meta.get("pid")
+        if not (_is_pid_alive(runner_pid) or _is_pid_alive(child_pid)):
+            status = "failed"
+            meta["status"] = "failed"
+            meta["finished_at"] = meta.get("finished_at") or time.time()
+            meta["error"] = meta.get("error") or "Job process exited unexpectedly without recording status."
+            _atomic_write_json(meta_path, meta)
+
+    now = time.time()
+    started = float(meta.get("started_at") or meta.get("created_at") or now)
+    end = float(meta.get("finished_at") or now)
+    elapsed = round(max(0.0, end - started), 2)
+
+    if status == "running":
+        resp: dict[str, Any] = {
+            "ok": True,
+            "job_id": job_id,
+            "status": "running",
+            "elapsed_seconds": elapsed,
+            "conversation_id": meta.get("conversation_id"),
+            "role": meta.get("role"),
+            "cwd": meta.get("cwd"),
+            "runner_pid": meta.get("runner_pid"),
+            "pid": meta.get("pid"),
+        }
+        for key in ("model", "effort", "warning", "worktree_path", "worktree_branch", "repo_root"):
+            if key in meta and meta[key] is not None:
+                resp[key] = meta[key]
+        tail = ANSI_ESCAPE_RE.sub("", _read_tail(job_dir / "stderr.log"))
+        if tail:
+            resp["stderr_tail"] = tail
+        return resp
+
+    stdout_path = job_dir / "stdout.json"
+    stderr_text = ANSI_ESCAPE_RE.sub("", _read_tail(job_dir / "stderr.log"))
+    parsed = parse_agy_json_output(
+        stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.exists() else ""
+    )
+
+    if status == "cancelled":
+        return {
+            "ok": False,
+            "job_id": job_id,
+            "status": "cancelled",
+            "elapsed_seconds": elapsed,
+            "conversation_id": meta.get("conversation_id"),
+            "role": meta.get("role"),
+            "cwd": meta.get("cwd"),
+            "stderr_tail": stderr_text,
+        }
+
+    worktree_info: dict[str, str] | None = None
+    if meta.get("worktree_path"):
+        worktree_info = {
+            "repo_root": meta.get("repo_root", ""),
+            "worktree_path": meta.get("worktree_path", ""),
+            "worktree_branch": meta.get("worktree_branch", ""),
+        }
+
+    result = _build_response_payload(
+        conversation_id=meta.get("conversation_id") or parsed.get("conversation_id") or "",
+        role=meta.get("role") or "",
+        cwd=meta.get("cwd") or "",
+        returncode=int(meta.get("exit_code") if meta.get("exit_code") is not None else -1),
+        parsed=parsed,
+        stderr=stderr_text,
+        model=meta.get("model"),
+        effort=meta.get("effort"),
+        worktree_info=worktree_info,
+        warning=meta.get("warning"),
+    )
+    result["job_id"] = job_id
+    result["job_status"] = status
+    result["elapsed_seconds"] = elapsed
+    if meta.get("error"):
+        result["error"] = meta["error"]
+        result["ok"] = False
+    return result
 
 
 def record_session(conversation_id: str, meta: dict[str, Any]) -> None:
@@ -484,6 +761,7 @@ def handle_agy_spawn(args: dict[str, Any]) -> dict[str, Any]:
     model, effort, warning = _resolve_model_and_effort(args.get("model"), args.get("effort"))
     add_dirs = args.get("add_dirs")
     allow_mcp_tools = args.get("allow_mcp_tools")
+    background = bool(args.get("background", False))
     timeout_seconds = int(args.get("timeout_seconds") or 0)
 
     if not task:
@@ -520,26 +798,48 @@ def handle_agy_spawn(args: dict[str, Any]) -> dict[str, Any]:
     )
 
     now = time.time()
+    session_meta: dict[str, Any] = {
+        "cwd": run_cwd,
+        "role": role,
+        "model": model,
+        "effort": effort,
+        "task_preview": task[:160],
+        "created_at": now,
+        "updated_at": now,
+        "turns": 1,
+    }
+    if worktree_info:
+        session_meta.update(worktree_info)
+
+    if background:
+        job_meta: dict[str, Any] = {
+            "kind": "spawn",
+            "cwd": run_cwd,
+            "role": role,
+            "model": model,
+            "effort": effort,
+            "warning": warning,
+            "task_preview": task[:160],
+        }
+        if worktree_info:
+            job_meta.update(worktree_info)
+        return _start_detached_job(
+            cmd=cmd,
+            cwd=run_cwd,
+            bridge_depth=depth,
+            timeout_seconds=timeout_seconds,
+            meta=job_meta,
+            session_meta=session_meta,
+        )
+
     returncode, parsed, stderr = run_agy_subprocess(
         cmd, cwd=run_cwd, timeout_seconds=timeout_seconds, bridge_depth=depth
     )
     conversation_id = parsed.get("conversation_id") or ""
 
     if conversation_id:
-        meta: dict[str, Any] = {
-            "conversation_id": conversation_id,
-            "cwd": run_cwd,
-            "role": role,
-            "model": model,
-            "effort": effort,
-            "task_preview": task[:160],
-            "created_at": now,
-            "updated_at": now,
-            "turns": 1,
-        }
-        if worktree_info:
-            meta.update(worktree_info)
-        record_session(conversation_id, meta)
+        session_meta["conversation_id"] = conversation_id
+        record_session(conversation_id, session_meta)
 
     return _build_response_payload(
         conversation_id=conversation_id,
@@ -559,6 +859,7 @@ def handle_agy_message(args: dict[str, Any]) -> dict[str, Any]:
     conversation_id = (args.get("conversation_id") or "").strip()
     message = (args.get("message") or "").strip()
     allow_mcp_tools = args.get("allow_mcp_tools")
+    background = bool(args.get("background", False))
     timeout_seconds = int(args.get("timeout_seconds") or 0)
 
     if not conversation_id:
@@ -606,11 +907,6 @@ def handle_agy_message(args: dict[str, Any]) -> dict[str, Any]:
         timeout_seconds=timeout_seconds,
     )
 
-    returncode, parsed, stderr = run_agy_subprocess(
-        cmd, cwd=cwd, timeout_seconds=timeout_seconds, bridge_depth=depth
-    )
-    returned_cid = parsed.get("conversation_id") or conversation_id
-
     worktree_info: dict[str, str] | None = None
     if stored.get("worktree_path"):
         worktree_info = {
@@ -619,18 +915,46 @@ def handle_agy_message(args: dict[str, Any]) -> dict[str, Any]:
             "worktree_branch": stored.get("worktree_branch", ""),
         }
 
-    record_session(
-        returned_cid,
-        {
-            "conversation_id": returned_cid,
+    session_meta: dict[str, Any] = {
+        "conversation_id": conversation_id,
+        "cwd": cwd,
+        "role": role,
+        "model": model,
+        "effort": effort,
+        "updated_at": time.time(),
+        "turns": int(stored.get("turns", 1)) + 1,
+    }
+    if worktree_info:
+        session_meta.update(worktree_info)
+
+    if background:
+        job_meta: dict[str, Any] = {
+            "kind": "message",
+            "conversation_id": conversation_id,
             "cwd": cwd,
             "role": role,
             "model": model,
             "effort": effort,
-            "updated_at": time.time(),
-            "turns": int(stored.get("turns", 1)) + 1,
-        },
+            "warning": warning,
+            "task_preview": message[:160],
+        }
+        if worktree_info:
+            job_meta.update(worktree_info)
+        return _start_detached_job(
+            cmd=cmd,
+            cwd=cwd,
+            bridge_depth=depth,
+            timeout_seconds=timeout_seconds,
+            meta=job_meta,
+            session_meta=session_meta,
+        )
+
+    returncode, parsed, stderr = run_agy_subprocess(
+        cmd, cwd=cwd, timeout_seconds=timeout_seconds, bridge_depth=depth
     )
+    returned_cid = parsed.get("conversation_id") or conversation_id
+    session_meta["conversation_id"] = returned_cid
+    record_session(returned_cid, session_meta)
 
     return _build_response_payload(
         conversation_id=returned_cid,
@@ -644,6 +968,101 @@ def handle_agy_message(args: dict[str, Any]) -> dict[str, Any]:
         worktree_info=worktree_info,
         warning=warning,
     )
+
+
+def handle_agy_status(args: dict[str, Any]) -> dict[str, Any]:
+    job_id = (args.get("job_id") or "").strip()
+    if not job_id:
+        raise ValueError("`job_id` is required.")
+    return _read_job_status(job_id)
+
+
+def handle_agy_wait(args: dict[str, Any]) -> dict[str, Any]:
+    job_id = (args.get("job_id") or "").strip()
+    if not job_id:
+        raise ValueError("`job_id` is required.")
+    wait_seconds = int(args.get("wait_seconds", 300))
+    deadline = None if wait_seconds <= 0 else (time.time() + wait_seconds)
+    while True:
+        info = _read_job_status(job_id)
+        if info.get("job_status", info.get("status")) != "running":
+            return info
+        if deadline is not None and time.time() >= deadline:
+            return info
+        time.sleep(0.5)
+
+
+def handle_agy_list_jobs(args: dict[str, Any]) -> dict[str, Any]:
+    status_filter = _normalize_optional_str(args.get("status"))
+    limit = int(args.get("limit", 20))
+    if not JOBS_DIR.exists():
+        return {"ok": True, "jobs": [], "total": 0}
+    jobs: list[dict[str, Any]] = []
+    for entry in JOBS_DIR.iterdir():
+        if not entry.is_dir() or not (entry / "meta.json").exists():
+            continue
+        info = _read_job_status(entry.name)
+        job_status = info.get("job_status", info.get("status"))
+        if status_filter and job_status != status_filter:
+            continue
+        summary = {
+            "job_id": info.get("job_id"),
+            "status": job_status,
+            "conversation_id": info.get("conversation_id"),
+            "role": info.get("role"),
+            "model": info.get("model"),
+            "effort": info.get("effort"),
+            "cwd": info.get("cwd"),
+            "elapsed_seconds": info.get("elapsed_seconds"),
+            "exit_code": info.get("exit_code"),
+        }
+        summary = {k: v for k, v in summary.items() if v is not None}
+        try:
+            meta = json.loads((entry / "meta.json").read_text(encoding="utf-8"))
+            summary["created_at"] = meta.get("created_at")
+            if meta.get("task_preview"):
+                summary["task_preview"] = meta.get("task_preview")
+        except Exception:
+            pass
+        jobs.append(summary)
+    jobs.sort(key=lambda j: j.get("created_at") or 0, reverse=True)
+    return {"ok": True, "jobs": jobs[:limit], "total": len(jobs)}
+
+
+def handle_agy_cancel(args: dict[str, Any]) -> dict[str, Any]:
+    job_id = (args.get("job_id") or "").strip()
+    force = bool(args.get("force", False))
+    if not job_id:
+        raise ValueError("`job_id` is required.")
+    meta_path = JOBS_DIR / job_id / "meta.json"
+    if not meta_path.exists():
+        return {"ok": False, "error": f"Unknown job_id: {job_id!r}"}
+
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if meta.get("status") != "running":
+        return {"ok": True, "job_id": job_id, "status": meta.get("status"), "already_finished": True}
+
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    runner_pid = meta.get("runner_pid")
+    child_pid = meta.get("pid")
+    meta["status"] = "cancelled"
+    meta["finished_at"] = time.time()
+    _atomic_write_json(meta_path, meta)
+
+    killed = False
+    if runner_pid and _is_pid_alive(runner_pid):
+        try:
+            os.killpg(runner_pid, sig)
+            killed = True
+        except ProcessLookupError:
+            pass
+    if not killed and child_pid and _is_pid_alive(child_pid):
+        try:
+            os.kill(child_pid, sig)
+            killed = True
+        except ProcessLookupError:
+            pass
+    return {"ok": True, "job_id": job_id, "status": "cancelled", "signal": sig.name, "killed": killed}
 
 
 def handle_agy_remove_worktree(args: dict[str, Any]) -> dict[str, Any]:
@@ -781,6 +1200,14 @@ TOOLS: list[dict[str, Any]] = [
                         "`--settings`. Read-only `agy-fast_fast` search/outline/slice tools are pre-allowed automatically."
                     ),
                 },
+                "background": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Run detached in the background and return `job_id` immediately. Survives MCP restarts; "
+                        "check/wait/cancel with `agy_status`, `agy_wait`, `agy_list_jobs`, `agy_cancel`."
+                    ),
+                },
                 "timeout_seconds": {
                     "type": "integer",
                     "default": 0,
@@ -836,6 +1263,14 @@ TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Optional extra MCP permission rules (e.g. 'server/tool' or 'server/*') added to per-session `--settings`.",
                 },
+                "background": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Run detached in the background and return `job_id` immediately. Survives MCP restarts; "
+                        "check/wait/cancel with `agy_status`, `agy_wait`, `agy_list_jobs`, `agy_cancel`."
+                    ),
+                },
                 "timeout_seconds": {
                     "type": "integer",
                     "default": 0,
@@ -843,6 +1278,56 @@ TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["conversation_id", "message"],
+        },
+    },
+    {
+        "name": "agy_status",
+        "description": "Check status of a background job started with `background=true` (returns final output when finished, or `stderr_tail` while running).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Job ID returned by `agy_spawn` or `agy_message`."},
+            },
+            "required": ["job_id"],
+        },
+    },
+    {
+        "name": "agy_wait",
+        "description": "Wait up to `wait_seconds` for a background job to finish (0 = wait until done), returning its status/output immediately upon completion.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Job ID returned by `agy_spawn` or `agy_message`."},
+                "wait_seconds": {
+                    "type": "integer",
+                    "default": 300,
+                    "description": "Maximum seconds to wait before returning current status (0 = wait until completion).",
+                },
+            },
+            "required": ["job_id"],
+        },
+    },
+    {
+        "name": "agy_list_jobs",
+        "description": "List recent background Antigravity jobs, optionally filtered by status.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": list(JOB_STATUS_VALUES), "description": "Optional status filter."},
+                "limit": {"type": "integer", "default": 20, "description": "Maximum number of jobs to return."},
+            },
+        },
+    },
+    {
+        "name": "agy_cancel",
+        "description": "Cancel a running background Antigravity job (sends SIGTERM to its process group, or SIGKILL if `force=true`).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Job ID to cancel."},
+                "force": {"type": "boolean", "default": False, "description": "Use SIGKILL instead of SIGTERM."},
+            },
+            "required": ["job_id"],
         },
     },
     {
@@ -904,6 +1389,10 @@ TOOLS: list[dict[str, Any]] = [
 TOOL_HANDLERS = {
     "agy_spawn": handle_agy_spawn,
     "agy_message": handle_agy_message,
+    "agy_status": handle_agy_status,
+    "agy_wait": handle_agy_wait,
+    "agy_list_jobs": handle_agy_list_jobs,
+    "agy_cancel": handle_agy_cancel,
     "agy_list_models": handle_agy_list_models,
     "agy_list_sessions": handle_agy_list_sessions,
     "agy_remove_worktree": handle_agy_remove_worktree,
@@ -989,6 +1478,9 @@ def process_request(msg: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def main() -> None:
+    if len(sys.argv) == 3 and sys.argv[1] == "--run-job":
+        run_detached_job(Path(sys.argv[2]))
+        return
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:

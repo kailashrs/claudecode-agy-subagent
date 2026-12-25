@@ -17,6 +17,7 @@ Zero-dependency Python stdio MCP server that lets **Claude Code** spawn, paralle
   - Passes `--model` and `--effort` (`none`, `low`, `medium`, `high`, `xhigh`, `max`) straight through and persists them in `.sessions.json` for `agy_message`.
   - First-class **Orchestrator** support with aliases `orchestrator` / `orchestrator-neon` (`gemini-pro-orchestrator-neon`) and `orchestrator-carbon` (`gemini-pro-orchestrator`). Because Orchestrator models reject `--effort`, `server.py` strips `--effort` automatically (returning a `warning` if explicitly requested, and clearing inherited `effort` when switching mid-session).
   - `agy_list_models()` dynamically parses `agy models` and returns `aliases`, `is_orchestrator`, and `supports_effort`.
+- **Optional detached background jobs**: Keep default `background: false` inside a background `Agent` worker for zero polling overhead. For long/restart-safe/cancellable runs, pass `background: true` to `agy_spawn`/`agy_message` and manage with `agy_status`, `agy_wait`, `agy_list_jobs`, and `agy_cancel` (plain JSON output + `.jobs/<job_id>/` state; survives MCP restarts).
 - **No artificial timeouts**: Always passes `--print-timeout 0s` unless a positive `timeout_seconds` is explicitly provided.
 - **Recursion guard**: Tracks `AGENT_BRIDGE_DEPTH` (default max `AGENT_BRIDGE_MAX_DEPTH=1`) to prevent infinite `claude → agy → claude` loops.
 - **Multi-turn resumption**: Every `agy_spawn` returns a `conversation_id` resumable via `agy_message` (`--conversation <id>`).
@@ -41,8 +42,12 @@ Zero-dependency Python stdio MCP server that lets **Claude Code** spawn, paralle
 
 ## MCP Tools
 
-- `agy_spawn(task, cwd, role="reviewer", worktree=False, model=None, effort=None, add_dirs=None, timeout_seconds=0)`
-- `agy_message(conversation_id, message, cwd=None, role=None, model=None, effort=None, timeout_seconds=0)`
+- `agy_spawn(task, cwd, role="reviewer", worktree=False, model=None, effort=None, add_dirs=None, allow_mcp_tools=None, background=False, timeout_seconds=0)`
+- `agy_message(conversation_id, message, cwd=None, role=None, model=None, effort=None, allow_mcp_tools=None, background=False, timeout_seconds=0)`
+- `agy_status(job_id)`
+- `agy_wait(job_id, wait_seconds=300)`
+- `agy_list_jobs(status=None, limit=20)`
+- `agy_cancel(job_id, force=False)`
 - `agy_list_models()`
 - `agy_list_sessions(limit=20)`
 - `agy_remove_worktree(conversation_id, delete_branch=False, force=False)`

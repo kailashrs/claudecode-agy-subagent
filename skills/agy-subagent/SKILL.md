@@ -9,7 +9,8 @@ description: >-
 
 # Antigravity (`agy`) Subagent Orchestration
 
-Use the `agy-subagent` MCP server (`agy_spawn`, `agy_message`, `agy_list_models`,
+Use the `agy-subagent` MCP server (`agy_spawn`, `agy_message`, `agy_status`,
+`agy_wait`, `agy_list_jobs`, `agy_cancel`, `agy_list_models`,
 `agy_list_sessions`, `agy_remove_worktree`, `agy_health`). For parallel/non-blocking
 runs, delegate each `agy` call to a background `Agent` worker (e.g., `agy-worker`).
 
@@ -50,3 +51,9 @@ runs, delegate each `agy` call to a background `Agent` worker (e.g., `agy-worker
 3. Resume the exact same Antigravity conversation with `agy_message(conversation_id=..., message=...)` for follow-ups, rebuttals, or follow-on edits.
 4. Always verify `agy`'s review findings or worktree changes before merging or reporting success.
 5. After landing or discarding a worktree branch, call `agy_remove_worktree(conversation_id=..., delete_branch=...)`.
+
+## Detached Background Jobs (`background: true`)
+
+- **Default (`background: false`)** inside a background `Agent` worker is most efficient (zero polling overhead).
+- Use **`background: true`** on `agy_spawn` / `agy_message` for very long runs (>10–15 min), restart survival, or cancellable jobs.
+- Manage detached jobs with `agy_status(job_id)`, `agy_wait(job_id, wait_seconds=300)`, `agy_list_jobs(status=...)`, and `agy_cancel(job_id)`. Prefer `agy_wait` over tight polling loops.

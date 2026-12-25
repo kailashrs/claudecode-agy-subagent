@@ -18,11 +18,15 @@ class AgySubagentServerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
         self.sessions_file = Path(self.tmpdir.name) / ".sessions.json"
+        self.jobs_dir = Path(self.tmpdir.name) / ".jobs"
         self.orig_sessions_path = server.SESSIONS_PATH
+        self.orig_jobs_dir = server.JOBS_DIR
         server.SESSIONS_PATH = self.sessions_file
+        server.JOBS_DIR = self.jobs_dir
 
     def tearDown(self) -> None:
         server.SESSIONS_PATH = self.orig_sessions_path
+        server.JOBS_DIR = self.orig_jobs_dir
         self.tmpdir.cleanup()
 
     def _init_temp_git_repo(self) -> Path:
@@ -53,6 +57,10 @@ class AgySubagentServerTests(unittest.TestCase):
             [
                 "agy_spawn",
                 "agy_message",
+                "agy_status",
+                "agy_wait",
+                "agy_list_jobs",
+                "agy_cancel",
                 "agy_list_models",
                 "agy_list_sessions",
                 "agy_remove_worktree",
@@ -363,6 +371,100 @@ class AgySubagentServerTests(unittest.TestCase):
             self.assertTrue(resp["result"]["isError"])
             data = json.loads(resp["result"]["content"][0]["text"])
             self.assertIn("AGY_BIN", data["error"])
+
+    def test_background_job_wait_list_and_cancel(self) -> None:
+        fake_cli = Path(self.tmpdir.name) / "fake_agy.py"
+        fake_cli.write_text(
+            "import json, os, sys, time\n"
+            "args = ' '.join(sys.argv[1:])\n"
+            "if 'SLEEP_FOREVER' in args:\n"
+            "    time.sleep(30)\n"
+            "assert os.environ.get('AGENT_BRIDGE_DEPTH') == '1'\n"
+            "print(json.dumps({'conversation_id': 'bg-conv-1', 'status': 'SUCCESS', 'response': 'AGY_BG_DONE', 'num_turns': 1}))\n",
+            encoding="utf-8",
+        )
+        wrapper = Path(self.tmpdir.name) / "fake_agy.sh"
+        wrapper.write_text(f"#!/bin/sh\nexec python3 {fake_cli} \"$@\"\n", encoding="utf-8")
+        wrapper.chmod(0o755)
+
+        with mock.patch.object(server, "find_agy_binary", return_value=str(wrapper)):
+            with mock.patch.dict(os.environ, {"AGENT_BRIDGE_DEPTH": "0"}, clear=False):
+                spawn_resp = server.process_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 60,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "agy_spawn",
+                            "arguments": {
+                                "task": "quick bg task",
+                                "cwd": self.tmpdir.name,
+                                "role": "researcher",
+                                "background": True,
+                            },
+                        },
+                    }
+                )
+                spawn_data = json.loads(spawn_resp["result"]["content"][0]["text"])
+                self.assertTrue(spawn_data["ok"])
+                self.assertEqual(spawn_data["status"], "running")
+                job_id = spawn_data["job_id"]
+
+                wait_resp = server.process_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 61,
+                        "method": "tools/call",
+                        "params": {"name": "agy_wait", "arguments": {"job_id": job_id, "wait_seconds": 15}},
+                    }
+                )
+                wait_data = json.loads(wait_resp["result"]["content"][0]["text"])
+                self.assertTrue(wait_data["ok"])
+                self.assertEqual(wait_data["job_status"], "completed")
+                self.assertEqual(wait_data["conversation_id"], "bg-conv-1")
+                self.assertEqual(wait_data["output"], "AGY_BG_DONE")
+                self.assertIn("bg-conv-1", server.load_sessions())
+
+                list_resp = server.process_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 62,
+                        "method": "tools/call",
+                        "params": {"name": "agy_list_jobs", "arguments": {"status": "completed"}},
+                    }
+                )
+                list_data = json.loads(list_resp["result"]["content"][0]["text"])
+                self.assertEqual(list_data["total"], 1)
+
+                slow_resp = server.process_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 63,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "agy_spawn",
+                            "arguments": {
+                                "task": "SLEEP_FOREVER",
+                                "cwd": self.tmpdir.name,
+                                "role": "researcher",
+                                "background": True,
+                            },
+                        },
+                    }
+                )
+                slow_job_id = json.loads(slow_resp["result"]["content"][0]["text"])["job_id"]
+                cancel_resp = server.process_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 64,
+                        "method": "tools/call",
+                        "params": {"name": "agy_cancel", "arguments": {"job_id": slow_job_id}},
+                    }
+                )
+                cancel_data = json.loads(cancel_resp["result"]["content"][0]["text"])
+                self.assertTrue(cancel_data["ok"])
+                self.assertEqual(cancel_data["status"], "cancelled")
+                self.assertEqual(server._read_job_status(slow_job_id)["status"], "cancelled")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 .sessions.json
+.jobs/
 __pycache__/
 *.py[cod]
 .DS_Store
