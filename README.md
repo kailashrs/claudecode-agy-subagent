@@ -5,14 +5,17 @@ Zero-dependency Python stdio MCP server that lets **Claude Code** spawn, paralle
 ## Features
 
 - **Role presets**:
-  - `researcher` — Read-only exploration (`--mode plan --sandbox`)
-  - `reviewer` — Adversarial critique (`--mode plan --sandbox`)
-  - `coder` — Implementation (`--mode accept-edits`)
+  - `researcher` — Read-only exploration (`--mode plan --sandbox`; no shell commands)
+  - `reviewer` — Adversarial critique (`--mode plan --sandbox`; no shell commands)
+  - `coder` — Implementation (`--mode accept-edits --sandbox` with `toolPermission: "proceed-in-sandbox"` and all `agy-fast_fast` tools allowed)
   - `autonomous` — Full tool access (`--dangerously-skip-permissions`; pair with `worktree: true`)
 - **Automatic git worktree creation & cleanup**:
   - Passing `worktree: true` (or a slug string) to `agy_spawn` creates `<repo_root>/.agy-worktrees/<slug>` on branch `agy/<slug>`, runs `agy` inside that worktree, and returns `worktree_path` / `worktree_branch`.
   - Clean up finished worktrees with `agy_remove_worktree(conversation_id, delete_branch=..., force=...)`.
-- **Scoped headless MCP permissions**: Automatically passes per-session `--settings` allowing read-only `agy-fast_fast` search/outline/slice tools (`batch_search`, `quick_outline`, `read_slices`) so headless `--mode plan --sandbox` runs don't stall on confirmation prompts, while explicitly denying `apply_edits` / `run_checks` in `researcher` and `reviewer` roles.
+- **Scoped headless permissions**: Automatically passes per-session `--settings` so headless `agy` runs don't abort on soft-denied tools:
+  - `researcher` / `reviewer`: allows read-only `agy-fast_fast` search/outline/slice tools, denies `apply_edits` / `run_checks`, and instructs the model not to call shell commands (pass `allow_commands` if a review explicitly needs e.g. `["git"]`).
+  - `coder`: runs with `--sandbox`, `toolPermission: "proceed-in-sandbox"`, and allows all `agy-fast_fast` tools (`batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`).
+  - Pass `allow_mcp_tools` or `allow_commands` to grant additional per-run `mcp(...)` / `command(...)` rules.
 - **Prompt-driven model, Orchestrator & effort selection**:
   - Passes `--model` and `--effort` (`none`, `low`, `medium`, `high`, `xhigh`, `max`) straight through and persists them in `.sessions.json` for `agy_message`.
   - First-class **Orchestrator** support with aliases `orchestrator` / `orchestrator-neon` (`gemini-pro-orchestrator-neon`) and `orchestrator-carbon` (`gemini-pro-orchestrator`). Because Orchestrator models reject `--effort`, `server.py` strips `--effort` automatically (returning a `warning` if explicitly requested, and clearing inherited `effort` when switching mid-session).

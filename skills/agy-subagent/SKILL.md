@@ -34,9 +34,9 @@ runs, delegate each `agy` call to a background `Agent` worker (e.g., `agy-worker
 
 | `role` | Use Case | `agy` Flags |
 | :--- | :--- | :--- |
-| `researcher` | Read-only codebase exploration | `--mode plan --sandbox` |
-| `reviewer` | Adversarial code/plan review | `--mode plan --sandbox` |
-| `coder` | Implementation & fixes | `--mode accept-edits` |
+| `researcher` | Read-only codebase exploration | `--mode plan --sandbox` (read-only `agy-fast_fast` tools; no shell unless `allow_commands` passed) |
+| `reviewer` | Adversarial code/plan review | `--mode plan --sandbox` (read-only `agy-fast_fast` tools; no shell unless `allow_commands` passed) |
+| `coder` | Implementation & fixes | `--mode accept-edits --sandbox` + `proceed-in-sandbox` + all `agy-fast_fast` tools (`apply_edits`, `run_checks`) |
 | `autonomous` | Full tool access | `--dangerously-skip-permissions` — **always set `worktree: true`** |
 
 - **Never** use `role: "autonomous"` for strictly read-only reviews or research—use `reviewer` or `researcher`.

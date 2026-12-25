@@ -98,10 +98,16 @@ class AgySubagentServerTests(unittest.TestCase):
             role="coder",
             effort="xhigh",
             allow_mcp_tools=["ghidra/*"],
+            allow_commands=["go test"],
         )
         self.assertIn("xhigh", xhigh_cmd)
+        self.assertIn("--sandbox", xhigh_cmd)
         coder_settings = json.loads(xhigh_cmd[xhigh_cmd.index("--settings") + 1])
+        self.assertEqual(coder_settings["toolPermission"], "proceed-in-sandbox")
+        self.assertIn("mcp(agy-fast_fast/apply_edits)", coder_settings["permissions"]["allow"])
+        self.assertIn("mcp(agy-fast_fast/run_checks)", coder_settings["permissions"]["allow"])
         self.assertIn("mcp(ghidra/*)", coder_settings["permissions"]["allow"])
+        self.assertIn("command(go test)", coder_settings["permissions"]["allow"])
         self.assertNotIn("deny", coder_settings["permissions"])
 
         auto_cmd = server.build_agy_args(

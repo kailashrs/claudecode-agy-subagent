@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "agy-subagent"
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.3.1"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 MAX_STORED_SESSIONS = 100
 WORKTREES_DIRNAME = ".agy-worktrees"
@@ -39,6 +39,11 @@ READONLY_MCP_DENY: tuple[str, ...] = (
     "mcp(agy-fast_fast/apply_edits)",
     "mcp(agy-fast_fast/run_checks)",
 )
+CODER_MCP_ALLOW: tuple[str, ...] = (
+    *READONLY_MCP_ALLOW,
+    "mcp(agy-fast_fast/apply_edits)",
+    "mcp(agy-fast_fast/run_checks)",
+)
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 MODEL_LINE_RE = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._:-]*)(?:\t|\s{2,})(.+)$")
@@ -52,6 +57,9 @@ ROLE_PRESETS: dict[str, dict[str, Any]] = {
             "[ROLE: CODEBASE RESEARCHER]\n"
             "Explore the codebase read-only. Cite exact file paths, symbol names, "
             "and line numbers for everything you observe. Do not modify files or speculate. "
+            "IMPORTANT: Do NOT call run_command/Bash/python scripts — shell commands are "
+            "soft-denied in headless read-only mode and abort the entire run. Use only "
+            "built-in file read/search tools and mcp_agy-fast_fast_{batch_search,quick_outline,read_slices}. "
             "Do not delegate back to Claude Code unless explicitly instructed."
         ),
     },
@@ -63,12 +71,15 @@ ROLE_PRESETS: dict[str, dict[str, Any]] = {
             "Critically audit the target for bugs, race conditions, security flaws, "
             "edge cases, and hidden assumptions. Do not give generic praise. "
             "Cite exact file paths and line numbers for every finding, ranked by severity. "
+            "IMPORTANT: Do NOT call run_command/Bash/python scripts — shell commands are "
+            "soft-denied in headless read-only mode and abort the entire run. Use only "
+            "built-in file read/search tools and mcp_agy-fast_fast_{batch_search,quick_outline,read_slices}. "
             "Do not modify files or delegate back to Claude Code unless explicitly instructed."
         ),
     },
     "coder": {
-        "description": "Implementation subagent using `--mode accept-edits`.",
-        "flags": ["--mode", "accept-edits"],
+        "description": "Implementation subagent using `--mode accept-edits --sandbox` with `proceed-in-sandbox` and agy-fast tools.",
+        "flags": ["--mode", "accept-edits", "--sandbox"],
         "preamble": (
             "[ROLE: IMPLEMENTATION SUBAGENT]\n"
             "Implement the requested changes cleanly, run relevant tests to verify, "
@@ -534,11 +545,16 @@ def record_session(conversation_id: str, meta: dict[str, Any]) -> None:
     save_sessions(sessions)
 
 
-def _build_settings_json(role: str, allow_mcp_tools: list[str] | None = None) -> str | None:
-    """Build per-session `--settings` JSON so read-only MCP search tools work in print mode."""
-    if role == "autonomous" and not allow_mcp_tools:
+def _build_settings_json(
+    role: str,
+    allow_mcp_tools: list[str] | None = None,
+    allow_commands: list[str] | None = None,
+) -> str | None:
+    """Build per-session `--settings` JSON so headless roles don't abort on soft-denied tools."""
+    if role == "autonomous" and not allow_mcp_tools and not allow_commands:
         return None
-    allow: list[str] = list(READONLY_MCP_ALLOW)
+    base_allow = CODER_MCP_ALLOW if role == "coder" else READONLY_MCP_ALLOW
+    allow: list[str] = list(base_allow)
     for item in allow_mcp_tools or []:
         rule = str(item).strip()
         if not rule:
@@ -547,10 +563,21 @@ def _build_settings_json(role: str, allow_mcp_tools: list[str] | None = None) ->
             rule = f"mcp({rule})"
         if rule not in allow:
             allow.append(rule)
+    for item in allow_commands or []:
+        rule = str(item).strip()
+        if not rule:
+            continue
+        if not rule.startswith("command("):
+            rule = f"command({rule})"
+        if rule not in allow:
+            allow.append(rule)
     permissions: dict[str, list[str]] = {"allow": allow}
     if role in ("researcher", "reviewer"):
         permissions["deny"] = list(READONLY_MCP_DENY)
-    return json.dumps({"permissions": permissions}, separators=(",", ":"))
+    settings: dict[str, Any] = {"permissions": permissions}
+    if role == "coder":
+        settings["toolPermission"] = "proceed-in-sandbox"
+    return json.dumps(settings, separators=(",", ":"))
 
 
 def build_agy_args(
@@ -562,6 +589,7 @@ def build_agy_args(
     effort: str | None = None,
     add_dirs: list[str] | None = None,
     allow_mcp_tools: list[str] | None = None,
+    allow_commands: list[str] | None = None,
     timeout_seconds: int = 0,
 ) -> list[str]:
     preset = ROLE_PRESETS[role]
@@ -573,7 +601,9 @@ def build_agy_args(
 
     cmd.extend(preset["flags"])
 
-    settings_json = _build_settings_json(role, allow_mcp_tools=allow_mcp_tools)
+    settings_json = _build_settings_json(
+        role, allow_mcp_tools=allow_mcp_tools, allow_commands=allow_commands
+    )
     if settings_json:
         cmd.extend(["--settings", settings_json])
 
@@ -761,6 +791,7 @@ def handle_agy_spawn(args: dict[str, Any]) -> dict[str, Any]:
     model, effort, warning = _resolve_model_and_effort(args.get("model"), args.get("effort"))
     add_dirs = args.get("add_dirs")
     allow_mcp_tools = args.get("allow_mcp_tools")
+    allow_commands = args.get("allow_commands")
     background = bool(args.get("background", False))
     timeout_seconds = int(args.get("timeout_seconds") or 0)
 
@@ -794,6 +825,7 @@ def handle_agy_spawn(args: dict[str, Any]) -> dict[str, Any]:
         effort=effort,
         add_dirs=add_dirs if isinstance(add_dirs, list) else None,
         allow_mcp_tools=allow_mcp_tools if isinstance(allow_mcp_tools, list) else None,
+        allow_commands=allow_commands if isinstance(allow_commands, list) else None,
         timeout_seconds=timeout_seconds,
     )
 
@@ -859,6 +891,7 @@ def handle_agy_message(args: dict[str, Any]) -> dict[str, Any]:
     conversation_id = (args.get("conversation_id") or "").strip()
     message = (args.get("message") or "").strip()
     allow_mcp_tools = args.get("allow_mcp_tools")
+    allow_commands = args.get("allow_commands")
     background = bool(args.get("background", False))
     timeout_seconds = int(args.get("timeout_seconds") or 0)
 
@@ -904,6 +937,7 @@ def handle_agy_message(args: dict[str, Any]) -> dict[str, Any]:
         model=model,
         effort=effort,
         allow_mcp_tools=allow_mcp_tools if isinstance(allow_mcp_tools, list) else None,
+        allow_commands=allow_commands if isinstance(allow_commands, list) else None,
         timeout_seconds=timeout_seconds,
     )
 
@@ -1197,7 +1231,16 @@ TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": (
                         "Optional extra MCP permission rules (e.g. 'server/tool' or 'server/*') added to per-session "
-                        "`--settings`. Read-only `agy-fast_fast` search/outline/slice tools are pre-allowed automatically."
+                        "`--settings`. Read-only `agy-fast_fast` tools are pre-allowed for all roles; `apply_edits` and "
+                        "`run_checks` are also pre-allowed for `coder`."
+                    ),
+                },
+                "allow_commands": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional shell command permission rules (e.g. 'git', 'python3', 'go test') added as "
+                        "`command(...)` rules in per-session `--settings`. `coder` already runs with `proceed-in-sandbox`."
                     ),
                 },
                 "background": {
@@ -1262,6 +1305,11 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional extra MCP permission rules (e.g. 'server/tool' or 'server/*') added to per-session `--settings`.",
+                },
+                "allow_commands": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional shell command permission rules (e.g. 'git', 'python3') added as `command(...)` rules in per-session `--settings`.",
                 },
                 "background": {
                     "type": "boolean",
